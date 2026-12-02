@@ -88,6 +88,11 @@ sudo make setcap
 `make setcap` grants `cap_perfmon` and `cap_dac_read_search`, which the Intel panel needs. Our
 build ran on Debian 13 with `build-essential` (g++ 14) in a `debian:trixie-slim` container.
 
+The code needs a C++23 standard library (`std::ranges::to`), so g++ 14 or newer. On aarch64, such as
+the DGX Spark's Ubuntu 24.04 (g++ 13), build in an `ubuntu:24.04` container with `g++-14` installed:
+`make CC=gcc-14 CXX=g++-14 GPU_SUPPORT=true`. A Linux GPU build compiles the Intel GPU sources on
+every arch, because the collector calls them; on a box with no Intel GPU that panel stays empty.
+
 ## Runtime requirements on Linux
 
 - **Kernel perf access.** Intel GPU load comes from the i915 PMU. Without root, that needs

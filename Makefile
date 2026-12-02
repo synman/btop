@@ -46,6 +46,12 @@ endif
 ifeq ($(PLATFORM_LC),macos)
 	GPU_SUPPORT := true
 endif
+#? btop_collect.cpp calls the intel_gpu_top sources whenever GPU_SUPPORT is set, so a Linux GPU build on
+#? any arch (aarch64 too) must compile them, or it fails to link on pmu_sample and pmu_calc
+ifeq ($(PLATFORM_LC)$(GPU_SUPPORT),linuxtrue)
+	INTEL_GPU_SUPPORT ?= true
+endif
+
 ifneq ($(GPU_SUPPORT),true)
 	GPU_SUPPORT := false
 endif
