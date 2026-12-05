@@ -2140,19 +2140,14 @@ namespace Gpu {
 			constexpr uint32_t query_mem_regions = 1; //? DRM_XE_DEVICE_QUERY_MEM_REGIONS
 			constexpr uint16_t mem_class_vram = 1; //? DRM_XE_MEM_REGION_CLASS_VRAM
 			constexpr unsigned long ioctl_device_query = _IOWR('d', 0x40, device_query); //? DRM_IOCTL_XE_DEVICE_QUERY
-			constexpr unsigned int engine_class_video = 2; //? DRM_XE_ENGINE_CLASS_VIDEO_DECODE
-			constexpr uint64_t event_engine_active = 0x02, event_engine_total = 0x03; //? xe_pmu.c event ids
-
-			struct Engine {
-				int active_fd = -1, total_fd = -1;
-				unsigned int gt = 0, class_ = 0, instance = 0;
-				uint64_t prev_active = 0, prev_total = 0;
-			};
+			//? Per engine class ("rcs", "vcs", ...): drm-cycles, drm-total-cycles and drm-engine-capacity of one DRM client
+			using ClassTicks = std::unordered_map<string, std::array<uint64_t, 3>>;
+			using Clients = std::unordered_map<string, ClassTicks>; //? keyed on drm-client-id
 
 			struct Dev {
 				string slot, card, name;
 				fs::path pci, hwmon;
-				vector<Engine> engines;
+				Clients prev_clients;
 				int drm_fd = -1;
 				bool online = false, vram = false, has_video = false;
 				bool engines_primed = false;
@@ -2177,54 +2172,69 @@ namespace Gpu {
 				return value;
 			}
 
-			static int perf_open(uint32_t type, uint64_t config, int cpu) {
-				perf_event_attr attr{};
-				attr.type = type;
-				attr.size = sizeof(attr);
-				attr.config = config;
-				return (int)syscall(SYS_perf_event_open, &attr, -1, cpu, -1, PERF_FLAG_FD_CLOEXEC);
-			}
-
 			static void close_dev(Dev& dev) {
-				for (auto& e : dev.engines) {
-					if (e.active_fd >= 0) close(e.active_fd);
-					if (e.total_fd >= 0) close(e.total_fd);
-				}
-				dev.engines.clear();
+				dev.prev_clients.clear();
 				if (dev.drm_fd >= 0) close(dev.drm_fd);
 				dev.drm_fd = -1;
 				dev.online = dev.vram = dev.has_video = dev.engines_primed = false;
 				dev.prev_uj = -1;
 			}
 
-			//? Every (gt, class, instance) engine the PMU accepts. An invalid combination is ENOENT, so each class is walked until
-			//? its first ENOENT. Compute (ccs) is class 4 and is included: a Vulkan or LLM load runs there and never on render.
-			static bool open_engines(Dev& dev) {
-				string pmu_slot = dev.slot;
-				std::ranges::replace(pmu_slot, ':', '_');
-				const string pmu = "/sys/bus/event_source/devices/xe_" + pmu_slot;
-				const long long type = read_ll(pmu + "/type");
-				if (type < 0) { Logger::debug("Intel xe {}: no PMU {}", dev.slot, pmu); return false; }
-				const long long cpu = std::max(0ll, read_ll(pmu + "/cpumask")); //? a single-CPU PMU: the mask names the CPU to open on
-				for (unsigned int gt = 0; gt < 4; gt++) {
-					for (unsigned int cls = 0; cls < 5; cls++) {
-						for (unsigned int inst = 0; inst < 16; inst++) {
-							const uint64_t id = (uint64_t)inst << 12 | (uint64_t)cls << 20 | (uint64_t)gt << 60;
-							const int active = perf_open((uint32_t)type, id | event_engine_active, (int)cpu);
-							if (active < 0) {
-								if (errno == ENOENT) break;
-								Logger::warning("Intel xe {}: PMU not opened ({}); it needs CAP_PERFMON and kernel.perf_event_paranoid <= 2", dev.slot, strerror(errno));
-								return false;
-							}
-							const int total = perf_open((uint32_t)type, id | event_engine_total, (int)cpu);
-							if (total < 0) { close(active); break; }
-							dev.engines.push_back({active, total, gt, cls, inst, 0, 0});
-							if (cls == engine_class_video) dev.has_video = true;
+			//? Engine busy comes from DRM fdinfo, never the xe PMU. An open xe PMU engine event holds GT forcewake for its whole
+			//? life (xe_pmu.c event_gt_forcewake), so a monitor that keeps one open pins the GT in C0 at full clock (91 W idle on
+			//? the B70, 2-5 W without). fdinfo takes no forcewake. One scan per tick: every client fd of this card, by drm-client-id.
+			static Clients scan_clients(const string& slot) {
+				Clients out;
+				std::error_code ec;
+				for (const auto& proc : fs::directory_iterator("/proc", ec)) {
+					const auto pid = proc.path().filename().string();
+					if (pid.empty() or not isdigit(pid[0])) continue;
+					std::error_code fd_ec;
+					for (const auto& fd : fs::directory_iterator(proc.path() / "fd", fd_ec)) {
+						std::error_code link_ec;
+						if (not fs::read_symlink(fd.path(), link_ec).string().starts_with("/dev/dri/")) continue;
+						std::ifstream info(proc.path() / "fdinfo" / fd.path().filename());
+						string driver, pdev, client;
+						ClassTicks ticks;
+						for (string line; std::getline(info, line);) {
+							const auto colon = line.find(':');
+							if (colon == string::npos) continue;
+							const string key = line.substr(0, colon);
+							std::istringstream value(line.substr(colon + 1));
+							if (key == "drm-driver") value >> driver;
+							else if (key == "drm-pdev") value >> pdev;
+							else if (key == "drm-client-id") value >> client;
+							else if (key.starts_with("drm-total-cycles-")) value >> ticks[key.substr(17)][1];
+							else if (key.starts_with("drm-cycles-")) value >> ticks[key.substr(11)][0];
+							else if (key.starts_with("drm-engine-capacity-")) value >> ticks[key.substr(20)][2];
 						}
+						if (driver == "xe" and pdev == slot and not client.empty()) out[client] = std::move(ticks);
 					}
 				}
-				if (dev.engines.empty()) { Logger::warning("Intel xe {}: the PMU accepted no engine", dev.slot); return false; }
-				return true;
+				return out;
+			}
+
+			//? Busy percent per engine class over the clients seen in both scans: the sum of their busy-cycle deltas over the
+			//? largest total-cycle delta times the class capacity. A counter that went backwards drops that client's class.
+			static void busy_from(const Clients& prev, const Clients& now, long long& busy, long long& video) {
+				std::unordered_map<string, std::pair<uint64_t, uint64_t>> per_class;
+				for (const auto& [id, cur] : now) {
+					const auto p = prev.find(id);
+					if (p == prev.end()) continue;
+					for (const auto& [cls, t] : cur) {
+						const auto q = p->second.find(cls);
+						if (q == p->second.end() or t[0] < q->second[0] or t[1] < q->second[1]) continue;
+						auto& acc = per_class[cls];
+						acc.first += t[0] - q->second[0];
+						acc.second = max(acc.second, (t[1] - q->second[1]) * max<uint64_t>(t[2], 1));
+					}
+				}
+				for (const auto& [cls, acc] : per_class) {
+					if (acc.second == 0) continue;
+					const long long util = clamp((long long)round((double)acc.first * 100.0 / (double)acc.second), 0ll, 100ll);
+					busy = max(busy, util);
+					if (cls == "vcs") video = max(video, util);
+				}
 			}
 
 			//? DRM_IOCTL_XE_DEVICE_QUERY, VRAM region: false when the node cannot be queried
@@ -2277,10 +2287,9 @@ namespace Gpu {
 					else if (hw_name == "xe_oc") dev.oc_hwmon = h.path();
 				}
 
-				if (not open_engines(dev)) { close_dev(dev); return false; }
-				string inventory;
-				for (const auto& e : dev.engines) inventory += fmt::format(" gt{}:class{}.{}", e.gt, e.class_, e.instance);
-				Logger::debug("Intel xe {}: {} engines opened:{}, vram query {}, hwmon {}", dev.slot, dev.engines.size(), inventory, dev.vram ? "ok" : "failed", dev.hwmon.empty() ? "none" : dev.hwmon.string());
+				for (const auto& gt : fs::directory_iterator(dev.pci / "tile0", ec))
+					if (fs::exists(gt.path() / "engines" / "vcs", ec)) dev.has_video = true;
+				Logger::debug("Intel xe {}: busy from fdinfo, video engine {}, vram query {}, hwmon {}", dev.slot, dev.has_video ? "yes" : "no", dev.vram ? "ok" : "failed", dev.hwmon.empty() ? "none" : dev.hwmon.string());
 				dev.online = true;
 				return true;
 			}
@@ -2336,28 +2345,15 @@ namespace Gpu {
 				}
 
 				long long busy = 0, video = 0;
-				std::pair<uint64_t, uint64_t> first_ticks{0, 0}; //? active and total tick deltas of the first engine, for the debug line
-				bool read_ok = dev.online;
 				if (dev.online) {
-					for (auto& e : dev.engines) {
-						uint64_t active = 0, total = 0;
-						if (read(e.active_fd, &active, sizeof(active)) != (ssize_t)sizeof(active) or read(e.total_fd, &total, sizeof(total)) != (ssize_t)sizeof(total)) {
-							read_ok = false;
-							break;
-						}
-						if (&e == &dev.engines.front()) first_ticks = {active - e.prev_active, total - e.prev_total};
-						if (dev.engines_primed and total > e.prev_total) {
-							const long long util = clamp((long long)round((double)(active - e.prev_active) * 100.0 / (double)(total - e.prev_total)), 0ll, 100ll);
-							busy = max(busy, util);
-							if (e.class_ == engine_class_video) video = max(video, util);
-						}
-						e.prev_active = active;
-						e.prev_total = total;
-					}
-					if (read_ok) dev.engines_primed = true;
+					Clients now = scan_clients(dev.slot);
+					if (dev.engines_primed) busy_from(dev.prev_clients, now, busy, video);
+					dev.prev_clients = std::move(now);
+					dev.engines_primed = true;
 				}
-				if (dev.online and not read_ok) {
-					Logger::warning("Intel xe {}: reads failed, device offline", dev.slot);
+				std::error_code pci_ec;
+				if (dev.online and not fs::exists(dev.pci, pci_ec)) {
+					Logger::warning("Intel xe {}: device gone, offline", dev.slot);
 					close_dev(dev);
 					dev.retry_at = now_ms + 5000;
 				}
@@ -2410,9 +2406,9 @@ namespace Gpu {
 				gpu->pwr_usage = (long long)round(pwr * 1000);
 				if (gpu->pwr_usage > gpu->pwr_max_usage) gpu->pwr_max_usage = gpu->pwr_usage;
 				gpu->gpu_percent.at("gpu-pwr-totals").push_back(clamp((long long)round((double)gpu->pwr_usage * 100.0 / (double)gpu->pwr_max_usage), 0ll, 100ll));
-				Logger::debug("Intel xe {} ({}): online={} busy={}% video={}% clock={}MHz vram={}/{}B power={}mW (max {}) temp={}C (max {}) vram_temp={}C fan={}rpm engines={} first_engine_ticks={}/{}",
+				Logger::debug("Intel xe {} ({}): online={} busy={}% video={}% clock={}MHz vram={}/{}B power={}mW (max {}) temp={}C (max {}) vram_temp={}C fan={}rpm clients={}",
 					dev.slot, dev.name, dev.online, busy, video, gpu->gpu_clock_speed, gpu->mem_used, gpu->mem_total, gpu->pwr_usage, gpu->pwr_max_usage,
-					gpu->temp.back(), gpu->temp_max, gpu->temp_mem.back(), gpu->fan_rpm, dev.engines.size(), first_ticks.first, first_ticks.second);
+					gpu->temp.back(), gpu->temp_max, gpu->temp_mem.back(), gpu->fan_rpm, dev.prev_clients.size());
 			}
 		}
 

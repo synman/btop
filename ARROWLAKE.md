@@ -31,8 +31,8 @@ gets its own GPU box after the i915 one. The vendored `src/linux/intel_gpu_top/`
 | Panel item | This branch, for an xe device |
 |---|---|
 | GPU name | `Intel Arc Pro B70` for id `8086:e223`, else the igt name table, else `Intel Battlemage (Gen20)` or `Intel GPU (xe)` |
-| GPU % | The busiest engine of any class, compute (ccs) included, from the xe PMU `engine-active-ticks` over `engine-total-ticks` |
-| ENC / DEC | The busiest video decode engine (class 2); the video engines do both jobs, as on the iGPU |
+| GPU % | The busiest engine class, compute (ccs) included, from DRM fdinfo: the clients' `drm-cycles-<class>` deltas over `drm-total-cycles-<class>` times `drm-engine-capacity-<class>`. Never the xe PMU: an open xe PMU engine event holds GT forcewake, which pinned the B70 at full clock and 91 W idle (2 to 5 W without) |
+| ENC / DEC | The video decode engine class (`vcs`) from the same fdinfo reading; shown when a GT lists `engines/vcs` |
 | Clock | `tile0/gt0/freq0/act_freq` in sysfs |
 | Memory | VRAM used and total from the xe device query on the render node |
 | Power | Card energy counter `energy1_input` in hwmon, as a change over time; the scale is `power1_cap` |
@@ -133,10 +133,10 @@ every arch, because the collector calls them; on a box with no Intel GPU that pa
 
     `make setcap` does not add it, because it lets btop attach to any process. Grant it only where
     you trust the btop binary and its users, such as a single-user kiosk.
-- **Intel xe.** The xe PMU needs `cap_perfmon` and `kernel.perf_event_paranoid` of 2 or lower, the same as i915.
+- **Intel xe.** GPU % reads other processes' `/proc/<pid>/fdinfo`, which needs `cap_sys_ptrace` for processes of
+  other users and containers; without it only btop's own user's clients count. It needs no PMU access.
   The VRAM figures need an openable render node (group `render`) or card node (group `video`). hwmon and sysfs
-  need nothing. An open PMU event and the hwmon reads keep a runtime-suspended card awake while btop runs. A card
-  that stops answering reads shows as offline and is probed again every 5 s; a card that was absent when btop
+  need nothing. A card whose PCI device disappears shows as offline and is probed again every 5 s; a card that was absent when btop
   started is not picked up later.
 - **NPU.** The NPU row and `NPU mem:` need the `intel_vpu` driver, which exposes
   `npu_busy_time_us`, `npu_current_frequency_mhz`, `npu_max_frequency_mhz` and
